@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# claude-priv: run Claude Code in the container, in the current folder.
+# All arguments are passed straight through to `claude`. See claude-priv-ctl for management commands.
+set -euo pipefail
+
+p=${BASH_SOURCE[0]}
+while [ -L "$p" ]; do
+  d=$(cd -P "$(dirname "$p")" && pwd)
+  p=$(readlink "$p")
+  case $p in /*) ;; *) p=$d/$p ;; esac
+done
+exec "$(cd -P "$(dirname "$p")" && pwd)/claude-priv-ctl" run "$@"

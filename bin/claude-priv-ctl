@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# claude-priv-ctl: manage the claude-priv Docker image, volumes and container.
+# Written for bash 3.2 (macOS default) and newer.
+set -euo pipefail
+
+IMAGE="${CLAUDE_PRIV_IMAGE:-claude-priv}"
+CONFIG_VOLUME="claude-config"
+TARGET_VOLUME="cargo-target"
+ENV_FILE="${CLAUDE_PRIV_ENV_FILE:-$HOME/.claude-priv.env}"
+
+# Resolve the real location of this script (following symlinks) to find the repo.
+resolve_dir() {
+  local p=$1 d
+  while [ -L "$p" ]; do
+    d=$(cd -P "$(dirname "$p")" && pwd)
+    p=$(readlink "$p")
+    case $p in /*) ;; *) p=$d/$p ;; esac
+  done
+  cd -P "$(dirname "$p")" && pwd
+}
+BIN_DIR=$(resolve_dir "${BASH_SOURCE[0]}")
+REPO_DIR=$(dirname "$BIN_DIR")
+
+die() { echo "claude-priv: $*" >&2; exit 1; }
+info() { echo "==> $*" >&2; }
+
+confirm() {
+  local answer
+  read -r -p "$1 [y/N] " answer
+  case $answer in [yY]|[yY][eE][sS]) return 0 ;; *) return 1 ;; esac
+}
+
+require_docker() {
+  command -v docker >/dev/null 2>&1 || die "docker not found in PATH"
+  docker info >/dev/null 2>&1 || die "Docker is not running (start Docker Desktop / Colima / Rancher Desktop)"
+}
+
+image_exists() { docker image inspect "$IMAGE" >/dev/null 2>&1; }
+
+build_image() {
+  require_docker
+  info "Building image '$IMAGE' from $REPO_DIR"
+  docker build -t "$IMAGE" "$@" "$REPO_DIR"
+}
+
+# Refuse folders whose path would hide parts of the container's own filesystem when mounted there.
+check_project_dir() {
+  local dir=$1
+  case $dir in
+    *,*) die "the current folder path contains a comma, which docker --mount cannot handle: $dir" ;;
+  esac
+  case $dir in
+    # The folder itself is a container directory, or something the container relies on lives below it
+    /|/home|/home/dev|/home/dev/.*|/home/dev/target|/home/dev/target/*|/tmp|/var|/run|/opt|/srv|/mnt|/media|\
+    /usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib64|/lib64/*|/etc|/etc/*|\
+    /proc|/proc/*|/sys|/sys/*|/dev|/dev/*)
+      die "cannot mount $dir at the same path in the container (it would hide container files). Run claude-priv from a project folder." ;;
+  esac
+}
+
+# Run a command in a new container with the current folder mounted at the same path as on the host.
+# Claude Code files sessions, memory and trust by absolute path, so a shared path like /workspace
+# would mix all projects together (e.g. --continue would resume another project's session).
+run_container() {
+  require_docker
+  check_project_dir "$PWD"
+  if ! image_exists; then
+    info "Image '$IMAGE' not found, building it first"
+    build_image
+  fi
+
+  # Only allocate a TTY when we have one, so piping (e.g. `claude-priv -p ...`) works.
+  local tty_flags="-i"
+  if [ -t 0 ] && [ -t 1 ]; then tty_flags="-it"; fi
+
+  local git_name git_email
+  git_name=$(git config user.name 2>/dev/null || true)
+  git_email=$(git config user.email 2>/dev/null || true)
+
+  local args=(
+    --rm "$tty_flags"
+    --mount "type=bind,src=$PWD,dst=$PWD"
+    -v "$CONFIG_VOLUME":/home/dev/.claude-config
+    -v "$TARGET_VOLUME":/home/dev/target
+    -e CARGO_TARGET_DIR=/home/dev/target
+    -e GIT_USER_NAME="$git_name"
+    -e GIT_USER_EMAIL="$git_email"
+    -w "$PWD"
+  )
+  if [ -f "$ENV_FILE" ]; then args+=(--env-file "$ENV_FILE"); fi
+
+  exec docker run "${args[@]}" "$IMAGE" "$@"
+}
+
+cmd_status() {
+  require_docker
+  echo "Repo:     $REPO_DIR"
+  echo "Image:    $IMAGE"
+  if image_exists; then
+    echo "  built:  $(docker image inspect -f '{{.Created}}' "$IMAGE")"
+    echo "  claude: $(docker run --rm --entrypoint claude "$IMAGE" --version 2>/dev/null || echo unknown)"
+  else
+    echo "  (not built — run: claude-priv-ctl build)"
+  fi
+  local v
+  for v in "$CONFIG_VOLUME" "$TARGET_VOLUME"; do
+    if docker volume inspect "$v" >/dev/null 2>&1; then
+      echo "Volume:   $v (exists)"
+    else
+      echo "Volume:   $v (missing, created on first run)"
+    fi
+  done
+  if [ -f "$ENV_FILE" ]; then echo "Env file: $ENV_FILE (used)"; else echo "Env file: $ENV_FILE (not present)"; fi
+  echo "Git:      $(git config user.name 2>/dev/null || echo '<no user.name>') <$(git config user.email 2>/dev/null || echo 'no user.email')> (from $PWD)"
+}
+
+cmd_reset() {
+  require_docker
+  local remove_image=0
+  if [ "${1:-}" = "--all" ]; then remove_image=1; fi
+  echo "This removes the volumes '$CONFIG_VOLUME' (login, settings, history) and '$TARGET_VOLUME' (build cache)."
+  if [ $remove_image -eq 1 ]; then echo "It also removes the image '$IMAGE'."; fi
+  confirm "Continue?" || { echo "Aborted."; exit 1; }
+  docker volume rm "$CONFIG_VOLUME" "$TARGET_VOLUME" 2>/dev/null || true
+  if [ $remove_image -eq 1 ]; then docker rmi "$IMAGE" 2>/dev/null || true; fi
+  info "Done. Run 'claude-priv' to log in again."
+}
+
+cmd_install() {
+  local dest=${1:-$HOME/.local/bin}
+  mkdir -p "$dest"
+  ln -sf "$BIN_DIR/claude-priv" "$dest/claude-priv"
+  ln -sf "$BIN_DIR/claude-priv-ctl" "$dest/claude-priv-ctl"
+  info "Linked claude-priv and claude-priv-ctl into $dest"
+  case ":$PATH:" in
+    *":$dest:"*) ;;
+    *) echo "Note: $dest is not in your PATH. Add this to ~/.zshrc or ~/.bashrc:"
+       echo "  export PATH=\"$dest:\$PATH\"" ;;
+  esac
+  echo "If you still have a 'claude-priv' shell function in your shell config, remove it — it takes precedence over the script."
+}
+
+usage() {
+  cat <<EOF
+Usage: claude-priv-ctl <command> [args]
+
+  run [args...]     Start Claude Code in the current folder (same as: claude-priv [args...])
+  shell             Open a bash shell in the container (current folder at its host path)
+  exec <cmd...>     Run any command in the container, e.g. exec cargo test
+  build [args...]   Build the image (extra args go to docker build)
+  update            Rebuild from scratch: latest base image, Claude Code and Rust
+  status            Show image, Claude Code version, volumes, env file and Git identity
+  reset [--all]     Remove the volumes (login, history, build cache); --all also removes the image
+  install [dir]     Symlink claude-priv and claude-priv-ctl into dir (default: ~/.local/bin)
+  help              Show this help
+
+Environment:
+  CLAUDE_PRIV_IMAGE      Image name (default: claude-priv)
+  CLAUDE_PRIV_ENV_FILE   Env file passed to the container if it exists (default: ~/.claude-priv.env)
+EOF
+}
+
+main() {
+  local cmd=${1:-help}
+  [ $# -gt 0 ] && shift
+  case $cmd in
+    run)     run_container claude "$@" ;;
+    shell)   run_container bash "$@" ;;
+    exec)    [ $# -gt 0 ] || die "usage: claude-priv-ctl exec <command...>"
+             run_container "$@" ;;
+    build)   build_image "$@" ;;
+    update)  build_image --pull --no-cache ;;
+    status)  cmd_status ;;
+    reset)   cmd_reset "$@" ;;
+    install) cmd_install "$@" ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; die "unknown command: $cmd" ;;
+  esac
+}
+
+main "$@"
